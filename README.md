@@ -57,6 +57,7 @@ python3 wrapped.py --since 2026-01-01 --until 2026-12-31 --json stats.json
 ## How the numbers are made
 
 - **Tokens.** Claude replies are deduplicated by message id, so resumed and forked sessions are not counted twice. Codex stores one total per thread; it is spread over the days the thread was active.
+- **Projects.** For ordinary working directories, the script looks for the nearest Git root (a `.git` directory or file). Outside Git it uses the working directory, keeping Claude subdirectories under the first prompt’s folder. Unassigned activity counts toward totals and stays out of the project ranking. Grouping by folder name combines moved checkouts, but also combines unrelated projects with the same name.
 - **Output tokens.** Older Claude Code versions logged subagent replies before the final usage arrived. For those replies the output is filled in with the per-model average, and the page says how much was filled in.
 - **Cost.** Claude only. Tokens are multiplied by the price per token implied by the cost records Claude Code keeps in its own logs. Summing those records directly would double count forked sessions. Codex does not record cost.
 - **Commits, pushes, PRs, lines.** Counted from successful agent commands (`git commit`, `arc commit`, `git push`, `gh pr create`) and from file edits. What you did by hand in a terminal is not included.
