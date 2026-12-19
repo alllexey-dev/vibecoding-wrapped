@@ -26,6 +26,7 @@ import time
 import urllib.parse
 import webbrowser
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 
 HOME = os.path.expanduser('~')
 
@@ -340,10 +341,12 @@ def scan_claude_file(path):
             'minutes': {k: v for k, v in minutes.items()}, 'misc': misc, 'top': not is_sub}
 
 
-def project_name(cwd):
+@lru_cache(maxsize=4096)
+def project_name(cwd, session_dir=None):
     if not cwd:
         return '?'
-    p = cwd.rstrip('/')
+    p = os.path.normpath(cwd).replace(os.sep, '/')
+    home = HOME.replace(os.sep, '/')
     if '/scratch-workspaces/' in p or '/local-agent-mode-sessions/' in p or '/Documents/Codex/' in p + '/':
         return 'без папки'
     for marker in ('/.claude/worktrees', '/.claude-worktrees', '/.worktrees'):
@@ -352,17 +355,27 @@ def project_name(cwd):
     m = re.search(r'/\.codex/worktrees/[^/]+/([^/]+)', p)
     if m:
         return m.group(1)
-    m = re.match(re.escape(HOME) + r'/(arcadias?)(/|$)', p)
+    m = re.match(re.escape(home) + r'/(arcadias?)(/|$)', p)
     if m:
         return 'arcadia'
-    if p == HOME:
+    if p == home:
         return '~'
-    m = re.match(re.escape(HOME) + r'/(?:proj|projects|code|src|dev|work|IdeaProjects|Documents|Desktop|Downloads|Developer|Development|repos|git|workspace)/([^/]+)', p, re.I)
-    if m:
-        return m.group(1)
-    m = re.match(re.escape(HOME) + r'/([^/]+)', p)
-    if m:
-        return m.group(1)
+
+    # Keep subdirectories together, including worktrees where .git is a file.
+    root = p
+    while os.path.isabs(root) and root != home:
+        parent, name = os.path.split(root)
+        if not name or parent == root:
+            break
+        if os.path.exists(os.path.join(root, '.git')):
+            return name
+        root = parent
+    # Claude can change into a subdirectory during a session, even outside Git.
+    if session_dir:
+        start = os.path.normpath(session_dir).replace(os.sep, '/')
+        if start != home and p.startswith(start + '/'):
+            return project_name(start)
+    # History may refer to a checkout that has since moved or disappeared.
     return os.path.basename(p) or p
 
 
@@ -434,12 +447,12 @@ class Agg:
     def ok(self, ts):
         return (self.since is None or ts >= self.since) and (self.until is None or ts < self.until)
 
-    def prompt(self, ts, nchar, flags, imgs, cwd, short, src):
+    def prompt(self, ts, nchar, flags, imgs, cwd, short, src, session_dir=None):
         d, lt = day_of(ts)
         self.days[d][2] += 1
         self.hours[lt.tm_hour] += 1
         self.weekdays[lt.tm_wday] += 1
-        self.projects[project_name(cwd)][1] += 1
+        self.projects[project_name(cwd, session_dir)][1] += 1
         self.c['prompts'] += 1
         self.c['prompts_' + src] += 1
         self.c['prompt_chars'] += nchar
@@ -518,6 +531,10 @@ def collect_claude(agg, root, jobs):
     print(file=sys.stderr)
 
     sess_tok, sess_cwd, sess_msgs = collections.Counter(), {}, collections.Counter()
+    # Use the first prompt even if it predates --since. Files arrive out of order.
+    for ts, _, _, _, _, cwd, sid, _ in sorted(prompts.values(), key=lambda row: row[0]):
+        if sid and cwd:
+            sess_cwd.setdefault(sid, cwd)
     tok_by_model = collections.defaultdict(lambda: [0, 0, 0, 0])
     avg_num, avg_den = collections.Counter(), collections.Counter()
     for v in msgs.values():
@@ -543,18 +560,19 @@ def collect_claude(agg, root, jobs):
         agg.c['sub_messages'] += 1 if is_sub else 0
         mm = agg.models[model_name(model)]
         mm[0] += total; mm[1] += out; mm[2] += 1; mm[3] = 'claude'
-        pr = agg.projects[project_name(cwd)]
+        pr = agg.projects[project_name(cwd, sess_cwd.get(sid))]
         pr[0] += total; pr[2].add(sid)
         agg.days[day_of(ts)[0]][0] += total
         sess_tok[sid] += total
-        sess_cwd.setdefault(sid, cwd)
+        if sid and cwd:
+            sess_cwd.setdefault(sid, cwd)
         sess_msgs[sid] += 1
         t = tok_by_model[model]
         t[0] += inp; t[1] += out; t[2] += cw; t[3] += cr
 
     for uid, (ts, nchar, nwords, flags, imgs, cwd, sid, short) in prompts.items():
         if agg.ok(ts):
-            agg.prompt(ts, nchar, flags, imgs, cwd, short, 'claude')
+            agg.prompt(ts, nchar, flags, imgs, cwd, short, 'claude', sess_cwd.get(sid))
 
     for tid, (name, detail, ts) in tools.items():
         if not agg.ok(ts):
@@ -1069,6 +1087,9 @@ def build(args):
     chatty = max(days, key=lambda d: days[d][2])
     top = lambda counter, n: [[k, v] for k, v in counter.most_common(n)]
     c = agg.c
+    # Unassigned activity still contributes to all overall statistics.
+    projects = [[k, v[0], v[1], len(v[2])] for k, v in agg.projects.items()
+                if k not in ('?', '~', '/', 'без папки')]
     return {
         'generated': datetime.now().isoformat(timespec='minutes'),
         'period': {'from': min(days), 'to': max(days), 'active_days': len(days)},
@@ -1093,8 +1114,8 @@ def build(args):
                  'estimated_usd': round(agg.cost['estimated'], 2),
                  'unpriced_tokens': agg.cost['unpriced_tokens']},
         'models': sorted(([k, v[0], v[1], v[2], v[3]] for k, v in agg.models.items()), key=lambda x: -x[1])[:8],
-        'projects': sorted(([k, v[0], v[1], len(v[2])] for k, v in agg.projects.items()), key=lambda x: -x[1])[:8],
-        'project_count': len(agg.projects),
+        'projects': sorted(projects, key=lambda x: -x[1])[:8],
+        'project_count': len(projects),
         'model_count': len(agg.models),
         'exts_total': sum(agg.exts.values()),
         'days': {d: v for d, v in days.items()},
